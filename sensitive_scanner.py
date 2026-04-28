@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 import argparse
+import codecs
 import os
 import re
 import json
 import threading
+import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import List, Dict, Any, Optional, Tuple
-from io import StringIO
+from typing import List, Dict, Any, Optional, Tuple, Generator
 
 
 class SensitiveScanner:
@@ -18,30 +19,38 @@ class SensitiveScanner:
         'iso-8859-1', 'latin-1', 'cp1252', 'shift_jis', 'euc-jp'
     ]
     
-    CHUNK_SIZE = 10 * 1024 * 1024  # 10MB per chunk
+    DEFAULT_CHUNK_SIZE = 10 * 1024 * 1024  # 10MB per chunk
+    OVERLAP_SIZE = 4 * 1024  # 4KB overlap to catch cross-chunk matches
+    TEXT_CHECK_SIZE = 8192  # Check first 8KB for text file detection
+    MAX_MATCH_LENGTH = 1024  # Maximum expected match length
     
     def __init__(self, root_dir: str, rules_file: str, max_file_size: int, 
-                 max_workers: int, output_file: str):
+                 max_workers: int, output_file: str, chunk_size: Optional[int] = None):
         self.root_dir = root_dir
         self.rules_file = rules_file
         self.max_file_size = max_file_size
         self.max_workers = max_workers
         self.output_file = output_file
+        self.chunk_size = chunk_size if chunk_size else self.DEFAULT_CHUNK_SIZE
         self.rules: List[Dict[str, Any]] = []
         self.results: List[Dict[str, Any]] = []
         self.lock = threading.Lock()
         self._completed_files = 0
         self._total_files = 0
         
-    def load_rules(self) -> None:
+    def _get_line_number(self, content: str, position: int) -> int:
+        return content.count('\n', 0, position) + 1
+    
+    def load_rules(self) -> bool:
         try:
             with open(self.rules_file, 'r', encoding='utf-8') as f:
                 rules_data = json.load(f)
                 self.rules = rules_data.get('rules', [])
         except Exception as e:
             print(f"Error loading rules file: {e}")
+            print(traceback.format_exc())
             self.rules = []
-            return
+            return False
         
         valid_rules = []
         for rule in self.rules:
@@ -56,6 +65,17 @@ class SensitiveScanner:
         
         self.rules = valid_rules
         print(f"Loaded {len(self.rules)} valid rules.")
+        return len(self.rules) > 0
+    
+    def _is_likely_text_file(self, file_path: str) -> bool:
+        try:
+            with open(file_path, 'rb') as f:
+                chunk = f.read(self.TEXT_CHECK_SIZE)
+                if b'\x00' in chunk:
+                    return False
+            return True
+        except Exception:
+            return False
     
     def _try_decode(self, content: bytes) -> Tuple[Optional[str], Optional[str]]:
         for encoding in self.COMMON_ENCODINGS:
@@ -66,37 +86,115 @@ class SensitiveScanner:
                 continue
         return None, None
     
+    def _detect_encoding(self, file_path: str) -> Optional[str]:
+        try:
+            with open(file_path, 'rb') as f:
+                sample = f.read(self.TEXT_CHECK_SIZE * 2)
+            _, encoding = self._try_decode(sample)
+            return encoding
+        except Exception:
+            return None
+    
     def _read_file_with_encoding(self, file_path: str) -> Tuple[Optional[str], Optional[str]]:
         try:
+            encoding = self._detect_encoding(file_path)
+            if encoding:
+                with open(file_path, 'rb') as f:
+                    content = f.read()
+                try:
+                    decoded = content.decode(encoding)
+                    return decoded, encoding
+                except Exception:
+                    pass
+            
             with open(file_path, 'rb') as f:
                 content = f.read()
             return self._try_decode(content)
         except Exception:
             return None, None
     
-    def _read_file_in_chunks(self, file_path: str, chunk_size: int = CHUNK_SIZE):
+    def _read_file_in_chunks(self, file_path: str, encoding: str, chunk_size: int) -> Generator[Tuple[str, int], None, None]:
         try:
             file_size = os.path.getsize(file_path)
+            
             if file_size <= chunk_size:
-                content, encoding = self._read_file_with_encoding(file_path)
+                content, _ = self._read_file_with_encoding(file_path)
                 if content is not None:
-                    yield content, 0, encoding
+                    yield content, 0
                 return
+            
+            decoder = codecs.getincrementaldecoder(encoding)(errors='replace')
+            buffer = b''
             
             with open(file_path, 'rb') as f:
                 offset = 0
                 while True:
                     chunk = f.read(chunk_size)
                     if not chunk:
+                        if buffer:
+                            try:
+                                decoded = decoder.decode(buffer, final=True)
+                                if decoded:
+                                    yield decoded, offset
+                            except Exception:
+                                pass
                         break
                     
-                    content, encoding = self._try_decode(chunk)
-                    if content is not None:
-                        yield content, offset, encoding
+                    buffer += chunk
                     
-                    offset += len(chunk)
+                    try:
+                        decoded = decoder.decode(buffer, final=False)
+                        if decoded:
+                            yield decoded, offset
+                        
+                        buffer = b''
+                        offset += len(chunk)
+                    except Exception:
+                        break
         except Exception:
             return
+    
+    def _apply_rules_to_content(self, content: str, file_path: str, encoding: str, 
+                                 base_offset: int = 0) -> List[Dict[str, Any]]:
+        chunk_results = []
+        
+        for rule in self.rules:
+            if 'compiled' not in rule:
+                continue
+            
+            try:
+                matches = list(rule['compiled'].finditer(content))
+                for match in matches:
+                    matched_text = match.group()
+                    start = base_offset + match.start()
+                    end = base_offset + match.end()
+                    line_number = self._get_line_number(content, match.start())
+                    
+                    context_start = max(0, match.start() - 30)
+                    context_end = min(len(content), match.end() + 30)
+                    context = content[context_start:context_end]
+                    context = re.sub(r'\n', ' ', context)
+                    
+                    result = {
+                        'file_path': file_path,
+                        'rule_name': rule.get('name', 'Unknown'),
+                        'rule_description': rule.get('description', ''),
+                        'matched_text': matched_text,
+                        'context': context,
+                        'start_position': start,
+                        'end_position': end,
+                        'line_number': line_number,
+                        'encoding': encoding
+                    }
+                    
+                    if not self._is_duplicate_match(result, chunk_results):
+                        chunk_results.append(result)
+            except Exception as e:
+                print(f"Warning: Error applying rule '{rule.get('name', 'Unknown')}' to {file_path}: {e}")
+                print(traceback.format_exc())
+                continue
+        
+        return chunk_results
     
     def get_files_to_scan(self) -> List[str]:
         files_to_scan = []
@@ -130,80 +228,64 @@ class SensitiveScanner:
         if file_size > self.max_file_size:
             return file_results
         
-        if file_size <= self.CHUNK_SIZE:
-            content, encoding = self._read_file_with_encoding(file_path)
-            if content is None:
-                return file_results
-            
-            for rule in self.rules:
-                if 'compiled' not in rule:
-                    continue
+        if not self._is_likely_text_file(file_path):
+            return file_results
+        
+        encoding = self._detect_encoding(file_path)
+        if not encoding:
+            return file_results
+        
+        actual_chunk_size = self.chunk_size
+        if file_size < actual_chunk_size * 2:
+            actual_chunk_size = file_size
+        
+        try:
+            if file_size <= actual_chunk_size:
+                content, used_encoding = self._read_file_with_encoding(file_path)
+                if content is None:
+                    return file_results
                 
-                try:
-                    matches = list(rule['compiled'].finditer(content))
-                    for match in matches:
-                        matched_text = match.group()
-                        start = match.start()
-                        end = match.end()
-                        
-                        context_start = max(0, start - 30)
-                        context_end = min(len(content), end + 30)
-                        context = content[context_start:context_end]
-                        context = re.sub(r'\n', ' ', context)
-                        
-                        result = {
-                            'file_path': file_path,
-                            'rule_name': rule.get('name', 'Unknown'),
-                            'rule_description': rule.get('description', ''),
-                            'matched_text': matched_text,
-                            'context': context,
-                            'start_position': start,
-                            'end_position': end,
-                            'encoding': encoding
-                        }
-                        
-                        if not self._is_duplicate_match(result, file_results):
-                            file_results.append(result)
-                except Exception as e:
-                    print(f"Warning: Error applying rule '{rule.get('name', 'Unknown')}' to {file_path}: {e}")
-                    continue
-        else:
-            total_offset = 0
-            for chunk, chunk_offset, encoding in self._read_file_in_chunks(file_path):
-                for rule in self.rules:
-                    if 'compiled' not in rule:
-                        continue
+                chunk_results = self._apply_rules_to_content(content, file_path, used_encoding, 0)
+                for result in chunk_results:
+                    if not self._is_duplicate_match(result, file_results):
+                        file_results.append(result)
+            else:
+                overlap = min(self.OVERLAP_SIZE, actual_chunk_size // 2)
+                total_offset = 0
+                
+                with open(file_path, 'rb') as f:
+                    prev_chunk_tail = b''
                     
-                    try:
-                        matches = list(rule['compiled'].finditer(chunk))
-                        for match in matches:
-                            matched_text = match.group()
-                            start = chunk_offset + match.start()
-                            end = chunk_offset + match.end()
+                    while True:
+                        chunk = f.read(actual_chunk_size)
+                        if not chunk:
+                            break
+                        
+                        chunk_with_overlap = prev_chunk_tail + chunk
+                        
+                        try:
+                            content = chunk_with_overlap.decode(encoding, errors='replace')
+                            base_offset = total_offset - len(prev_chunk_tail)
                             
-                            context_start = max(0, match.start() - 30)
-                            context_end = min(len(chunk), match.end() + 30)
-                            context = chunk[context_start:context_end]
-                            context = re.sub(r'\n', ' ', context)
+                            chunk_results = self._apply_rules_to_content(
+                                content, file_path, encoding, base_offset
+                            )
                             
-                            result = {
-                                'file_path': file_path,
-                                'rule_name': rule.get('name', 'Unknown'),
-                                'rule_description': rule.get('description', ''),
-                                'matched_text': matched_text,
-                                'context': context,
-                                'start_position': start,
-                                'end_position': end,
-                                'encoding': encoding
-                            }
-                            
-                            if not self._is_duplicate_match(result, file_results):
-                                file_results.append(result)
-                    except Exception as e:
-                        print(f"Warning: Error applying rule '{rule.get('name', 'Unknown')}' to {file_path}: {e}")
-                        continue
-                
-                total_offset += len(chunk)
+                            for result in chunk_results:
+                                if (result['start_position'] >= total_offset or 
+                                    result['end_position'] > total_offset):
+                                    if not self._is_duplicate_match(result, file_results):
+                                        file_results.append(result)
+                        except Exception as e:
+                            print(f"Warning: Error processing chunk in {file_path}: {e}")
+                            print(traceback.format_exc())
+                        
+                        prev_chunk_tail = chunk[-overlap:] if len(chunk) >= overlap else chunk
+                        total_offset += len(chunk)
+                        
+        except Exception as e:
+            print(f"Error scanning file {file_path}: {e}")
+            print(traceback.format_exc())
         
         return file_results
     
@@ -213,9 +295,7 @@ class SensitiveScanner:
             return self._completed_files
     
     def scan(self) -> None:
-        self.load_rules()
-        
-        if not self.rules:
+        if not self.load_rules():
             print("No valid rules loaded. Exiting.")
             return
         
@@ -225,6 +305,7 @@ class SensitiveScanner:
         
         print(f"Found {self._total_files} files to scan.")
         print(f"Using {self.max_workers} threads for concurrent scanning.")
+        print(f"Chunk size: {self.chunk_size / (1024*1024):.2f} MB")
         print("-" * 60)
         
         with ThreadPoolExecutor(max_workers=self.max_workers) as executor:
@@ -240,12 +321,13 @@ class SensitiveScanner:
                             for result in file_results:
                                 if not self._is_duplicate_match(result, self.results):
                                     self.results.append(result)
-                                    print(f"[HIT] {result['rule_name']}: {result['file_path']}")
+                                    print(f"[HIT] {result['rule_name']}: {result['file_path']} (Line {result['line_number']})")
                                     print(f"      Matched: {result['matched_text']}")
                                     print(f"      Context: {result['context']}")
                                     print()
                 except Exception as e:
                     print(f"Error processing {file_path}: {e}")
+                    print(traceback.format_exc())
                 
                 completed = self._increment_progress()
                 if completed % 10 == 0 or completed == self._total_files:
@@ -294,6 +376,13 @@ def main():
     )
     
     parser.add_argument(
+        '--chunk-size', '-c', 
+        type=int, 
+        default=10*1024*1024, 
+        help='Chunk size in bytes for large file processing (default: 10MB)'
+    )
+    
+    parser.add_argument(
         '--threads', '-t', 
         type=int, 
         default=4, 
@@ -321,7 +410,8 @@ def main():
         rules_file=args.rules,
         max_file_size=args.max_size,
         max_workers=args.threads,
-        output_file=args.output
+        output_file=args.output,
+        chunk_size=args.chunk_size
     )
     
     print("=" * 60)
@@ -330,6 +420,7 @@ def main():
     print(f"Scan directory: {args.dir}")
     print(f"Rules file: {args.rules}")
     print(f"Max file size: {args.max_size} bytes ({args.max_size/(1024*1024):.2f} MB)")
+    print(f"Chunk size: {args.chunk_size} bytes ({args.chunk_size/(1024*1024):.2f} MB)")
     print(f"Threads: {args.threads}")
     print(f"Output file: {args.output}")
     print("=" * 60)
